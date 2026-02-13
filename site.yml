@@ -1,0 +1,107 @@
+# Настройка всех серверов
+- name: Configure All Servers
+  hosts: all
+  become: yes
+  vars:
+    # 1. Пользователи по заданию
+    admins: ['admin-1', 'admin-2', 'admin-3']
+    tech_users: ['ansible', 'autodeploy']
+
+    # 2. Пакеты по заданию
+    common_packages: ['mc', 'ncdu', 'cifs-utils', 'nfs-common', 'docker.io', 'python3-docker']
+
+    # 3. Docker (фиксируем версию из репозитория Ubuntu)
+    docker_package: "docker.io"
+
+  tasks:
+    # Установка имени хоста (чтобы в Swarm они различались)
+    - name: Set hostname
+      hostname:
+        name: "{{ inventory_hostname }}"
+
+    # Установка пакетов
+    - name: Install required packages
+      apt:
+        name: "{{ common_packages }}"
+        state: present
+        update_cache: yes
+
+    # Установка Docker
+    - name: Install Docker from standard repo
+      apt:
+        name: "{{ docker_package }}"
+        state: present
+
+    # Создание администраторов
+    - name: Create Admin users
+      user:
+        name: "{{ item }}"
+        groups: sudo
+        shell: /bin/bash
+        append: yes
+      loop: "{{ admins }}"
+
+    # Создание технических пользователей
+    - name: Create Tech users
+      user:
+        name: "{{ item }}"
+        shell: /bin/bash
+      loop: "{{ tech_users }}"
+
+    # БЕЗОПАСНОСТЬ SSH
+    - name: Disable Password Authentication
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PasswordAuthentication'
+        line: 'PasswordAuthentication no'
+      notify: Restart SSH
+
+    - name: Disable Root Login
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PermitRootLogin'
+        line: 'PermitRootLogin no'
+      notify: Restart SSH
+
+  handlers:
+    - name: Restart SSH
+      service:
+        name: ssh
+        state: restarted
+
+# Инициализация Swarm (только на Manager)
+- name: Init Swarm Manager
+  hosts: managers
+  become: yes
+  tasks:
+    - name: Initialize Swarm
+      docker_swarm:
+        state: present
+        advertise_addr: "{{ ansible_host }}"
+      register: swarm_info
+
+# Подключение Worker-ов
+- name: Join Workers
+  hosts: workers
+  become: yes
+  vars:
+    # Берем токен и IP менеджера из памяти Ansible
+    manager_ip: "{{ hostvars[groups['managers'][0]]['ansible_host'] }}"
+    worker_token: "{{ hostvars[groups['managers'][0]]['swarm_info']['swarm_facts']['JoinTokens']['Worker'] }}"
+  tasks:
+    - name: Join Swarm Cluster
+      docker_swarm:
+        state: join
+        advertise_addr: "{{ ansible_host }}"
+        join_token: "{{ worker_token }}"
+        remote_addrs: ["{{ manager_ip }}:2377"]
+
+# Назначение лейблов (Делает Manager)
+- name: Label Workers
+  hosts: managers
+  become: yes
+  tasks:
+    - name: Assign label 'worker' to nodes
+      command: "docker node update --label-add type=worker {{ item }}"
+      loop: "{{ groups['workers'] }}"
+      ignore_errors: yes
